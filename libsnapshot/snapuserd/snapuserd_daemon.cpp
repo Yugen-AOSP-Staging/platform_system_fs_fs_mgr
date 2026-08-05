@@ -195,6 +195,8 @@ bool Daemon::StartServerForUserspaceSnapshots(int arg_start, int argc, char** ar
     // Set block_server_opener_
     user_server_.Initialize(FLAGS_ublk);
 
+    user_server_.SetServerRunning();
+
     if (FLAGS_socket_handoff) {
         return user_server_.RunForSocketHandoff();
     }
@@ -290,11 +292,18 @@ void Daemon::MaskAllSignals() {
 }
 
 void Daemon::Interrupt() {
-    user_server_.Interrupt();
+    // TODO: We cannot access system property during first stage init.
+    // Until we remove the dm-snapshot code, we will have this check
+    // and verify it through a temp variable.
+    if (user_server_.IsServerRunning()) {
+        user_server_.Interrupt();
+    }
 }
 
 void Daemon::ReceivedSocketSignal() {
-    user_server_.ReceivedSocketSignal();
+    if (user_server_.IsServerRunning()) {
+        user_server_.ReceivedSocketSignal();
+    }
 }
 
 void Daemon::SignalHandler(int signal) {

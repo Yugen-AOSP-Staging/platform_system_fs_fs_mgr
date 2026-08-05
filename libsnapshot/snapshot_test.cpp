@@ -339,7 +339,22 @@ class SnapshotTest : public ::testing::Test {
         return AssertionSuccess();
     }
 
+    AssertionResult MapUpdateSnapshot(const std::string& name, std::string* path) {
+        TestPartitionOpener opener(fake_super);
+        CreateLogicalPartitionParams params{
+                .block_device = fake_super,
+                .metadata_slot = 1,
+                .partition_name = name,
+                .timeout_ms = 10s,
+                .partition_opener = &opener,
+        };
 
+        auto result = sm->MapUpdateSnapshot(params, path);
+        if (!result) {
+            return AssertionFailure() << "Cannot open snapshot for writing: " << name;
+        }
+        return AssertionSuccess();
+    }
 
     AssertionResult DeleteSnapshotDevice(const std::string& snapshot) {
         AssertionResult res = AssertionSuccess();
@@ -376,6 +391,17 @@ class SnapshotTest : public ::testing::Test {
     AssertionResult CreateCowImage(const std::string& name) {
         if (!sm->CreateCowImage(lock_.get(), name)) {
             return AssertionFailure() << "Cannot create COW image " << name;
+        }
+        std::string cow_device;
+        auto map_res = MapCowImage(name, 10s, &cow_device);
+        if (!map_res) {
+            return map_res;
+        }
+        if (!InitializeKernelCow(cow_device)) {
+            return AssertionFailure() << "Cannot zero fill " << cow_device;
+        }
+        if (!sm->UnmapCowImage(name)) {
+            return AssertionFailure() << "Cannot unmap " << name << " after zero filling it";
         }
         return AssertionSuccess();
     }
@@ -495,7 +521,12 @@ TEST_F(SnapshotTest, CreateSnapshot) {
     ASSERT_TRUE(AcquireLock());
 
     PartitionCowCreator cow_creator;
-    cow_creator.compression_algorithm = FLAGS_compression_method;
+    cow_creator.using_snapuserd = true;
+    if (cow_creator.using_snapuserd) {
+        cow_creator.compression_algorithm = FLAGS_compression_method;
+    } else {
+        cow_creator.compression_algorithm = "none";
+    }
 
     static const uint64_t kDeviceSize = 1024 * 1024;
     SnapshotStatus status;
@@ -518,7 +549,7 @@ TEST_F(SnapshotTest, CreateSnapshot) {
         ASSERT_EQ(status.state(), SnapshotState::CREATED);
         ASSERT_EQ(status.device_size(), kDeviceSize);
         ASSERT_EQ(status.snapshot_size(), kDeviceSize);
-        ASSERT_TRUE(status.using_snapuserd());
+        ASSERT_EQ(status.using_snapuserd(), cow_creator.using_snapuserd);
         ASSERT_EQ(status.compression_algorithm(), cow_creator.compression_algorithm);
     }
 
@@ -1821,7 +1852,7 @@ TEST_F(SnapshotUpdateTest, DisableUblkViaManifest) {
         // verify SnapshotUpdateStatus has ublk disabled
         ASSERT_FALSE(status.ublk_snapshots_enabled());
         // verify SnapshotManager also sees ublk disabled
-        ASSERT_FALSE(sm->UpdateUsesUblk(local_lock.get()));
+        ASSERT_FALSE(sm->UpdateUsesUblk());
     }
 }
 
@@ -2225,6 +2256,7 @@ TEST_F(SnapshotUpdateTest, DataWipeWithStaleSnapshots) {
         ASSERT_TRUE(AcquireLock());
 
         PartitionCowCreator cow_creator = {
+                .using_snapuserd = true,
                 .compression_algorithm = FLAGS_compression_method,
         };
         SnapshotStatus status;
@@ -2694,7 +2726,7 @@ TEST_F(SnapshotUpdateTest, MergeRespectsSourceUblkDisabled) {
         ASSERT_TRUE(AcquireLock());
         auto local_lock = std::move(lock_);
         auto status = sm->ReadSnapshotUpdateStatus(local_lock.get());
-        ASSERT_FALSE(sm->UpdateUsesUblk(local_lock.get()));
+        ASSERT_FALSE(sm->UpdateUsesUblk());
     }
 
     ASSERT_TRUE(WriteSnapshots());

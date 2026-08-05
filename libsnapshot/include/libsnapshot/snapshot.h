@@ -198,6 +198,14 @@ class ISnapshotManager {
     virtual Return CreateUpdateSnapshots(
             const chromeos_update_engine::DeltaArchiveManifest& manifest) = 0;
 
+    // Map a snapshotted partition for OTA clients to write to. Write-protected regions are
+    // determined previously in CreateSnapshots.
+    //
+    // |snapshot_path| must not be nullptr.
+    //
+    // This method will return false if ro.virtual_ab.compression.enabled is true.
+    virtual bool MapUpdateSnapshot(const android::fs_mgr::CreateLogicalPartitionParams& params,
+                                   std::string* snapshot_path) = 0;
 
     // Create an ICowWriter to build a snapshot against a target partition. The partition name
     // must be suffixed. If a source partition exists, it must be specified as well. The source
@@ -207,7 +215,7 @@ class ISnapshotManager {
             const android::fs_mgr::CreateLogicalPartitionParams& params,
             std::optional<uint64_t> label = {}) = 0;
 
-    // Unmap a snapshot device or CowWriter that was previously opened with
+    // Unmap a snapshot device or CowWriter that was previously opened with MapUpdateSnapshot,
     // OpenSnapshotWriter. All outstanding open descriptors, writers, or
     // readers must be deleted before this is called.
     virtual bool UnmapUpdateSnapshot(const std::string& target_partition_name) = 0;
@@ -353,7 +361,8 @@ class SnapshotManager final : public ISnapshotManager {
     UpdateState GetUpdateState(double* progress = nullptr) override;
     bool UpdateUsesSnapuserd() override;
     Return CreateUpdateSnapshots(const DeltaArchiveManifest& manifest) override;
-
+    bool MapUpdateSnapshot(const CreateLogicalPartitionParams& params,
+                           std::string* snapshot_path) override;
     std::unique_ptr<ICowWriter> OpenSnapshotWriter(
             const android::fs_mgr::CreateLogicalPartitionParams& params,
             std::optional<uint64_t> label) override;
@@ -384,7 +393,8 @@ class SnapshotManager final : public ISnapshotManager {
         uevent_regen_callback_ = callback;
     }
 
-    // Returns true if snapshots are active (an update is in progress).
+    // If true, compression is enabled for this update. This is used by
+    // first-stage to decide whether to launch snapuserd.
     bool AreSnapshotsActive();
 
     // This is primarily invoked during device reboot after an OTA update.
@@ -400,6 +410,8 @@ class SnapshotManager final : public ISnapshotManager {
 
     // Resume the snapshot merge.
     bool ResumeSnapshotMerge();
+
+    enum class SnapshotDriver { DM_SNAPSHOT, DM_USER, UBLK };
 
     bool UpdateUsesUblk();
     // Add new public entries above this line.
@@ -448,6 +460,7 @@ class SnapshotManager final : public ISnapshotManager {
     friend struct AutoDeleteSnapshot;
     friend struct PartitionCowCreator;
 
+    using DmTargetSnapshot = android::dm::DmTargetSnapshot;
     using IImageManager = android::fiemap::IImageManager;
     using TargetInfo = android::dm::DeviceMapper::TargetInfo;
 
@@ -484,6 +497,8 @@ class SnapshotManager final : public ISnapshotManager {
     };
     static std::unique_ptr<LockedFile> OpenFile(const std::string& file, int lock_flags);
 
+    SnapshotDriver GetSnapshotDriver(LockedFile* lock);
+
     // Create a new snapshot record. This creates the backing COW store and
     // persists information needed to map the device. The device can be mapped
     // with MapSnapshot().
@@ -507,6 +522,16 @@ class SnapshotManager final : public ISnapshotManager {
     Return CreateCowImage(LockedFile* lock, const std::string& name);
     Return CreateCowImageWithTimeout(LockedFile* lock, const std::string& name);
 
+    // Map a snapshot device that was previously created with CreateSnapshot.
+    // If a merge was previously initiated, the device-mapper table will have a
+    // snapshot-merge target instead of a snapshot target. If the timeout
+    // parameter greater than zero, this function will wait the given amount
+    // of time for |dev_path| to become available, and fail otherwise. If
+    // timeout_ms is 0, then no wait will occur and |dev_path| may not yet
+    // exist on return.
+    bool MapSnapshot(LockedFile* lock, const std::string& name, const std::string& base_device,
+                     const std::string& cow_device, const std::chrono::milliseconds& timeout_ms,
+                     std::string* dev_path);
     bool MapUserspaceCowDmUser(const std::string& name, const std::string& misc_name,
                                const std::string& cow_file, const std::string& base_device,
                                const std::string& base_path_merge, uint64_t base_sectors,
@@ -652,12 +677,15 @@ class SnapshotManager final : public ISnapshotManager {
     // Note that these require the name of the device containing the snapshot,
     // which may be the "inner" device. Use GetsnapshotDeviecName().
 
+    bool QuerySnapshotStatus(const std::string& dm_name, std::string* target_type,
+                             DmTargetSnapshot::Status* status);
     bool IsSnapshotDevice(const std::string& dm_name, TargetInfo* target = nullptr);
 
     // Internal callback for when merging is complete.
     bool OnSnapshotMergeComplete(LockedFile* lock, const std::string& name,
                                  const SnapshotStatus& status);
-    bool CollapseSnapshotDevice(const std::string& name, const SnapshotStatus& status);
+    bool CollapseSnapshotDevice(LockedFile* lock, const std::string& name,
+                                const SnapshotStatus& status);
 
     struct [[nodiscard]] MergeResult {
         explicit MergeResult(UpdateState state,
@@ -720,6 +748,9 @@ class SnapshotManager final : public ISnapshotManager {
 
         // COW name (eg system_cow). Not present if no COW is needed.
         std::string cow_device_name;
+
+        // dm-snapshot instance. Not present in Update mode for VABC.
+        std::string snapshot_device;
     };
 
     // Helpers for OpenSnapshotWriter.
@@ -777,6 +808,9 @@ class SnapshotManager final : public ISnapshotManager {
     // This should only be called in recovery.
     bool UnmapAllPartitionsInRecovery();
 
+    // Check no snapshot overflows. Note that this returns false negatives if the snapshot
+    // overflows, then is remapped and not written afterwards.
+    bool EnsureNoOverflowSnapshot(LockedFile* lock);
 
     enum class Slot { Unknown, Source, Target };
     friend std::ostream& operator<<(std::ostream& os, SnapshotManager::Slot slot);
@@ -831,6 +865,9 @@ class SnapshotManager final : public ISnapshotManager {
     // Helper of UpdateUsesSnapuserd
     bool UpdateUsesSnapuserd(LockedFile* lock);
 
+    // Check if current update uses userspace snapshots
+    bool UpdateUsesUserSnapshots(LockedFile* lock);
+
     // Check if io_uring API's need to be used
     bool UpdateUsesIouring(LockedFile* lock);
 
@@ -876,6 +913,7 @@ class SnapshotManager final : public ISnapshotManager {
     std::function<bool(const std::string&)> uevent_regen_callback_;
     std::unique_ptr<SnapuserdClient> snapuserd_client_;
     std::unique_ptr<LpMetadata> old_partition_metadata_;
+    std::optional<bool> is_snapshot_userspace_;
     std::optional<bool> is_snapshot_ublk_;
 };
 
